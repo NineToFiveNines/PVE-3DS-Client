@@ -1,0 +1,9 @@
+--atlas -f rgba8888 -z auto
+png/logo_tile.png
+png/logo_bar.png
+png/glow.png
+png/halo.png
+png/ic_server.png
+png/ic_plus.png
+png/ic_info.png
+png/ic_ok.png

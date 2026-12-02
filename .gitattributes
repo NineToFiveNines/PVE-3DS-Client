@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.png binary
+*.wav binary
+*.ttf binary
+tests/host/fixtures/i18n/*.txt -text

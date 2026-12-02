@@ -1,0 +1,13 @@
+build-*/
+dist/
+*.3dsx
+*.cia
+*.elf
+*.smdh
+*.icn
+*.bnr
+romfs/fonts/
+tools/bin/
+tests/host/out/
+__pycache__/
+release/

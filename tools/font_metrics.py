@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 NineToFiveNines — 2026-12-02T16:11:52Z
+"""
+  font_metrics.py glyphs               code points to rasterise (stdout, for mkbcfnt -w)
+  font_metrics.py bcfnt NAME OUT       build one font with mkbcfnt (body14 ... title24, legacy, brand)
+  font_metrics.py header [OUT]         build the UI fonts in a temp dir, parse them and write
+                                       source/core/font_metrics.h (advance widths, line feed)
+"""
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP = os.path.dirname(HERE)
+BODY_SRC = ['assets/fonts/inter-semibold.ttf', 'assets/fonts/noto-sans-jp-regular.otf']
+TITLE_SRC = ['assets/fonts/inter-bold.ttf', 'assets/fonts/noto-sans-jp-regular.otf']
+BODY_TIERS = (14, 16, 18)
+TITLE_TIERS = (20, 22, 24)
+FONTS = {
+    'legacy': (16, ['assets/fonts/inter-variable.ttf', 'assets/fonts/noto-sans-jp-regular.otf']),
+    'brand': (32, ['assets/fonts/bebas-neue-v16-latin-400.ttf', 'assets/fonts/inter-variable.ttf',
+                   'assets/fonts/noto-sans-jp-regular.otf']),
+}
+for _px in BODY_TIERS:
+    FONTS['body%d' % _px] = (_px * 0.75, BODY_SRC)
+for _px in TITLE_TIERS:
+    FONTS['title%d' % _px] = (_px * 0.75, TITLE_SRC)
+KANA = list(range(0x3000, 0x3040)) + list(range(0x3040, 0x30A0)) + list(range(0x30A0, 0x3100))
+
+
+def code_points():
+    cps = set()
+    with open(os.path.join(HERE, 'glyphs.txt'), encoding='ascii') as f:
+        cps.update(int(t) for t in f.read().split())
+    cps.update(KANA)
+    i18n = os.path.join(APP, 'romfs', 'i18n')
+    for name in sorted(os.listdir(i18n)):
+        if not name.endswith('.txt'):
+            continue
+        with open(os.path.join(i18n, name), encoding='utf-8-sig') as f:
+            for line in f:
+                if line.startswith('#') or '=' not in line:
+                    continue
+                cps.update(ord(c) for c in line.split('=', 1)[1] if ord(c) >= 32)
+    return sorted(c for c in cps if 32 <= c < 0x10000)
+
+
+def mkbcfnt():
+    exe = shutil.which('mkbcfnt')
+    if not exe:
+        exe = os.path.join(os.environ.get('DEVKITPRO', '/opt/devkitpro'), 'tools', 'bin', 'mkbcfnt')
+    if not os.path.exists(exe):
+        sys.exit('mkbcfnt not found (devkitPro tools)')
+    return exe
+
+
+def build(name, out):
+    size, srcs = FONTS[name]
+    with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False) as g:
+        g.write(' '.join(str(c) for c in code_points()))
+        wl = g.name
+    try:
+        subprocess.run([mkbcfnt(), '-s', str(size), '-w', wl, '-o', out] + [os.path.join(APP, s) for s in srcs],
+                       check=True, stdout=subprocess.DEVNULL)
+    finally:
+        os.unlink(wl)
+
+
+def parse(path):
+    d = open(path, 'rb').read()
+    if d[:4] != b'CFNT':
+        sys.exit(path + ': not a bcfnt')
+    off = struct.unpack_from('<H', d, 6)[0]
+    assert d[off:off + 4] == b'FINF', 'FINF expected'
+    _ftype, line_feed, _alt = struct.unpack_from('<BBH', d, off + 8)
+    _dl, _dgw, dcw = struct.unpack_from('<bBB', d, off + 12)
+    _enc, _tglp, cwdh, cmap = struct.unpack_from('<BIII', d, off + 15)
+    widths = {}
+    while cwdh:
+        start, end, nxt = struct.unpack_from('<HHI', d, cwdh)
+        for i in range(start, end + 1):
+            widths[i] = d[cwdh + 8 + (i - start) * 3 + 2]
+        cwdh = nxt
+    glyph = {}
+    while cmap:
+        begin, end, method, _r, nxt = struct.unpack_from('<HHHHI', d, cmap)
+        p = cmap + 12
+        if method == 0:
+            first = struct.unpack_from('<H', d, p)[0]
+            for c in range(begin, end + 1):
+                glyph[c] = first + c - begin
+        elif method == 1:
+            for c in range(begin, end + 1):
+                gi = struct.unpack_from('<H', d, p + (c - begin) * 2)[0]
+                if gi != 0xFFFF:
+                    glyph[c] = gi
+        else:
+            n = struct.unpack_from('<H', d, p)[0]
+            for k in range(n):
+                c, gi = struct.unpack_from('<HH', d, p + 2 + k * 4)
+                if gi != 0xFFFF:
+                    glyph[c] = gi
+        cmap = nxt
+    return line_feed, dcw, {c: widths.get(g, dcw) for c, g in glyph.items()}
+
+
+HASHED = ['assets/fonts/inter-semibold.ttf', 'assets/fonts/inter-bold.ttf', 'assets/fonts/inter-variable.ttf',
+          'assets/fonts/noto-sans-jp-regular.otf', 'tools/glyphs.txt'] + \
+         ['romfs/i18n/%s.txt' % l for l in ('de', 'en', 'es', 'fr', 'it', 'ja', 'nl', 'pt', 'ru')]
+
+
+def sources_hash():
+    h = 2166136261
+    for rel in HASHED:
+        with open(os.path.join(APP, rel), 'rb') as f:
+            for b in f.read():
+                if b != 13:
+                    h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def header(out):
+    tmp = tempfile.mkdtemp()
+    try:
+        parts = ['// SPDX-License-Identifier: MIT', '// Copyright (c) 2026 NineToFiveNines',
+                 '// GENERATED by tools/font_metrics.py header - do not edit.',
+                 '// Advance widths (pixels at the native size) of the user-interface bitmap fonts, for the',
+                 '// host tests. On the console r_text_fit reads the same values from the loaded fonts.',
+                 '#ifndef PV_FONT_METRICS_H', '#define PV_FONT_METRICS_H', '#include <stdint.h>',
+                 'typedef struct { uint16_t cp; uint8_t w; } FmGlyph;',
+                 'typedef struct { int px; int lineFeed; int defWidth; int n; const FmGlyph *g; } FmFont;',
+                 '#define FM_SOURCES_HASH 0x%08Xu   /* fonts + glyphs.txt + language files */' % sources_hash()]
+        names = []
+        fonts = [('body', '%s%d' % ('body', px), px) for px in BODY_TIERS] + \
+                [('title', '%s%d' % ('title', px), px) for px in TITLE_TIERS] + [('legacy', 'legacy', 0)]
+        for fam, name, px in fonts:
+            p = os.path.join(tmp, name + '.bcfnt')
+            build(name, p)
+            lf, dcw, m = parse(p)
+            rows = ['{%d,%d}' % (c, w) for c, w in sorted(m.items())]
+            parts.append('static const FmGlyph FM_%s_GLYPHS[%d] = {' % (name.upper(), len(rows)))
+            for i in range(0, len(rows), 12):
+                parts.append('\t' + ','.join(rows[i:i + 12]) + ',')
+            parts.append('};')
+            parts.append('static const FmFont FM_%s = { %d, %d, %d, %d, FM_%s_GLYPHS };' %
+                         (name.upper(), px, lf, dcw, len(rows), name.upper()))
+            names.append((fam, name))
+        for fam in ('body', 'title'):
+            lst = [n for f, n in names if f == fam]
+            parts.append('static const FmFont *const FM_%s_TIERS[%d] = { %s };' %
+                         (fam.upper(), len(lst), ', '.join('&FM_' + n.upper() for n in lst)))
+        parts.append('#endif')
+        with open(out, 'w', encoding='ascii', newline='\n') as f:
+            f.write('\n'.join(parts) + '\n')
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == 'glyphs':
+        print(' '.join(str(c) for c in code_points()))
+    elif len(argv) == 4 and argv[1] == 'bcfnt' and argv[2] in FONTS:
+        build(argv[2], argv[3])
+    elif len(argv) >= 2 and argv[1] == 'header':
+        header(argv[2] if len(argv) > 2 else os.path.join(APP, 'source', 'core', 'font_metrics.h'))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main(sys.argv)
